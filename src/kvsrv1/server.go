@@ -18,23 +18,41 @@ func DPrintf(format string, a ...interface{}) (n int, err error) {
 	return
 }
 
+type KVInstance struct {
+	value string
+	version uint64
+}
 
 type KVServer struct {
 	mu sync.Mutex
 
 	// Your definitions here.
+	kvMap map[string]KVInstance
 }
 
 func MakeKVServer() *KVServer {
 	kv := &KVServer{}
-	// Your code here.
+
+	kv.kvMap = make(map[string]KVInstance)
 	return kv
 }
 
 // Get returns the value and version for args.Key, if args.Key
 // exists. Otherwise, Get returns ErrNoKey.
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
-	// Your code here.
+	kv.mu.Lock()
+    defer kv.mu.Unlock()
+
+	kvInstance, exists := kv.kvMap[args.Key]
+	if !exists {
+		reply.Err = rpc.ErrNoKey
+		return
+	}
+
+	reply.Value = kvInstance.value
+	reply.Version = kvInstance.version
+	reply.Err = rpc.OK
+
 }
 
 // Update the value for a key if args.Version matches the version of
@@ -42,7 +60,34 @@ func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 // If the key doesn't exist, Put installs the value if the
 // args.Version is 0, and returns ErrNoKey otherwise.
 func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
-	// Your code here.
+	kv.mu.Lock()
+    defer kv.mu.Unlock()
+
+	kvInstance, exists := kv.kvMap[args.Key]
+
+	if exists {
+		if args.Version == kvInstance.version {
+			kv.kvMap[args.Key] = kvInstance {
+				value: args.Value
+				version: args.Version + 1
+			}
+			reply.Err = rpc.OK
+		} else {
+			reply.Err = rpc.ErrVersion
+		}
+	} else {
+		if args.Version == 0 {
+			kv.kvMap[args.Key] = KVInstance{
+                value:   args.Value,
+                version: 1,
+            }
+            reply.Err = rpc.OK
+		} else {
+			reply.Err = rpc.ErrNoKey
+		}
+
+	}
+
 }
 
 // You can ignore Kill() for this lab
