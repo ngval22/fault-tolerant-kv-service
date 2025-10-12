@@ -20,7 +20,7 @@ func DPrintf(format string, a ...interface{}) (n int, err error) {
 
 type KVInstance struct {
 	value string
-	version uint64
+	version rpc.Tversion
 }
 
 type KVServer struct {
@@ -67,9 +67,9 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 
 	if exists {
 		if args.Version == kvInstance.version {
-			kv.kvMap[args.Key] = kvInstance {
-				value: args.Value
-				version: args.Version + 1
+			kv.kvMap[args.Key] = KVInstance {
+				value: args.Value,
+				version: args.Version + 1,
 			}
 			reply.Err = rpc.OK
 		} else {
