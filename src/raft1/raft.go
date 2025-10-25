@@ -34,6 +34,7 @@ type Raft struct {
 	// state a Raft server must maintain.
 
 	state         string       // "follower", "candidate", "leader"
+	lastHeartbeat   time.Time		// last time valid heartbeat
 
 	// persistent states
 	currentTerm int
@@ -159,6 +160,42 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	}
 }
 
+// AppendEntries RPC
+type AppendEntriesArgs struct {
+	Term			int
+	LeaderId        int
+	PrevLogIndex    int
+	PrevLogTerm     int
+	Entries		    []LogEntry
+	LeaderCommit    int
+}
+
+type AppendEntriesReply struct {
+	Term			int
+	Success			bool
+}
+
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+    defer rf.mu.Unlock()
+
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		reply.Success = false
+		return
+	}
+	// log checks for 3B
+
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+		rf.state = "follower"
+	}
+	reply.Term = rf.currentTerm
+	reply.Success = true
+	rf.lastHeartbeat = time.Now()
+}
+
 // example code to send a RequestVote RPC to a server.
 // server is the index of the target server in rf.peers[].
 // expects RPC arguments in args.
@@ -236,14 +273,55 @@ func (rf *Raft) killed() bool {
 
 func (rf *Raft) ticker() {
 	for rf.killed() == false {
-
 		// Your code here (3A)
 		// Check if a leader election should be started.
+		rf.mu.Lock()
+        state := rf.state
+        lastHeartbeat := rf.lastHeartbeat
+        rf.mu.Unlock()
 
-
+		electionTimeout := 200 + (rand.Int63() % 150)
+		timePassed = time.since(lastHeard)
+		if state != "leader" && timePassed > time.Duration(electionTimeout)*time.Millisecond {
+			go rf.startElection()
+		}
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
-		ms := 50 + (rand.Int63() % 300)
+		ms := 100 + (rand.Int63() % 300)
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+func (rf *Raft) heartbeat() {
+	for rf.killed() == false {
+		rf.mu.Lock()        
+		if rf.state != "leader" {
+            rf.mu.Unlock()
+            return
+        }
+        currentTerm := rf.currentTerm
+        rf.mu.Unlock()
+
+		for peerId := range rf.peers {
+			if peerId == rf.me {
+				continue
+			}
+			args := AppendEntriesArgs {
+				Term: currentTerm,
+				LeaderId: rf.me, 
+				PrevLogIndex: -1, 
+				PrevLogTerm: -1,
+				Entries: []LogEntry{},
+				LeaderCommit: rf.commitIndex,
+			}
+			reply := AppendEntriesReply {
+				Success: false,
+			}
+			ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
+			// handle success/failure for 3B
+		}
+
+		ms := 50 + (rand.Int63() % 100)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
@@ -283,6 +361,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+	go rf.heartbeat()
 
 
 	return rf
