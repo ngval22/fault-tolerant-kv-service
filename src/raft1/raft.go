@@ -19,6 +19,7 @@ import (
 	"6.5840/tester1"
 )
 
+type LogEntry struct {}
 
 // A Go object implementing a single Raft peer.
 type Raft struct {
@@ -32,15 +33,31 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 
+	state         string       // "follower", "candidate", "leader"
+
+	// persistent states
+	currentTerm int
+	votedFor    int				// -1 for null
+	log         []LogEntry		   	// only terms for now (3A), indexting starts at 1
+
+	// volatile states
+	commitIndex int				// highest log committed
+	lastApplied int				// highest applied to state machine
+
+	// volatile leader-only
+	nextIndex   []int			// for each follower, next log index to send
+	matchIndex  []int			// highest log entry that we know was replicated to that server
 }
 
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
-	var term int
-	var isleader bool
-	// Your code here (3A).
+	var term int = rf.currentTerm
+	var isleader bool = (rf.state == "leader")
+
 	return term, isleader
 }
 
@@ -105,17 +122,41 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
+	Term			int
+	CandidateId		int
+	LastLogIndex	int
+	LastLogTerm		int
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
+	Term			int
+	VoteGranted		bool
 }
 
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
+	rf.mu.Lock()
+    defer rf.mu.Unlock()
+
+	if args.Term > rf.currentTerm {
+        rf.currentTerm = args.Term
+        rf.votedFor = -1
+        rf.state = "follower"
+    }
+
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		reply.VoteGranted = false
+	} else if rf.votedFor == -1 || rf.votedFor == args.CandidateId {	// also check logs in 3B
+		rf.votedFor = args.CandidateId
+		reply.VoteGranted = true
+	} else {
+		reply.VoteGranted = false
+	}
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -225,6 +266,18 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// Your initialization code here (3A, 3B, 3C).
 
+	rf.state = "follower"
+
+	rf.currentTerm = 0
+	rf.votedFor = -1
+	rf.log = make([]LogEntry, 1)				// to be changed to log entry struct, index 0 is dummy
+
+	rf.commitIndex = 0
+	rf.lastApplied = 0
+
+	rf.nextIndex = make([]int, len(peers))
+	rf.matchIndex = make([]int, len(peers))
+	
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
