@@ -8,6 +8,7 @@ package raft
 
 import (
 	//	"bytes"
+	// "fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,7 @@ type Raft struct {
 
 	state         string       // "follower", "candidate", "leader"
 	lastHeartbeat   time.Time		// last time valid heartbeat
+	votesReceived int
 
 	// persistent states
 	currentTerm int
@@ -155,6 +157,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	} else if rf.votedFor == -1 || rf.votedFor == args.CandidateId {	// also check logs in 3B
 		rf.votedFor = args.CandidateId
 		reply.VoteGranted = true
+		rf.lastHeartbeat = time.Now()
 	} else {
 		reply.VoteGranted = false
 	}
@@ -190,6 +193,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
 		rf.state = "follower"
+		rf.votesReceived = 0
 	}
 	reply.Term = rf.currentTerm
 	reply.Success = true
@@ -280,14 +284,14 @@ func (rf *Raft) ticker() {
         lastHeartbeat := rf.lastHeartbeat
         rf.mu.Unlock()
 
-		electionTimeout := 200 + (rand.Int63() % 150)
-		timePassed = time.since(lastHeard)
+		electionTimeout := 1000 + (rand.Int63() % 150)
+		timePassed := time.Since(lastHeartbeat)
 		if state != "leader" && timePassed > time.Duration(electionTimeout)*time.Millisecond {
-			go rf.startElection()
+			go rf.holdElection()
 		}
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
-		ms := 100 + (rand.Int63() % 300)
+		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
@@ -300,6 +304,7 @@ func (rf *Raft) heartbeat() {
             return
         }
         currentTerm := rf.currentTerm
+		commitIndex := rf.commitIndex
         rf.mu.Unlock()
 
 		for peerId := range rf.peers {
@@ -312,18 +317,86 @@ func (rf *Raft) heartbeat() {
 				PrevLogIndex: -1, 
 				PrevLogTerm: -1,
 				Entries: []LogEntry{},
-				LeaderCommit: rf.commitIndex,
+				LeaderCommit: commitIndex,
 			}
 			reply := AppendEntriesReply {
 				Success: false,
 			}
-			ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
-			// handle success/failure for 3B
+			go func(peerId int) {
+				// ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
+				rf.peers[peerId].Call("Raft.AppendEntries", &args, &reply)
+				// handle success/failure for 3B
+			}(peerId)
 		}
 
-		ms := 50 + (rand.Int63() % 100)
+		ms := 100 + (rand.Int63() % 50)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
+}
+
+func (rf *Raft) holdElection() {
+    rf.mu.Lock()
+    rf.state = "candidate"
+    rf.currentTerm+=1
+    term := rf.currentTerm
+    rf.votedFor = rf.me
+    rf.votesReceived = 1 // voted for self
+	loglen := len(rf.log) - 1
+    rf.mu.Unlock()
+
+
+    for peerId := range rf.peers {
+        if peerId == rf.me {
+            continue
+        }
+
+		args := RequestVoteArgs{
+			Term:         term,
+			CandidateId:  rf.me,
+			LastLogIndex: loglen,
+			LastLogTerm:  0,
+		}
+		go func(peerId int) {
+			var reply RequestVoteReply
+			ok := rf.peers[peerId].Call("Raft.RequestVote", &args, &reply)
+			if ok {
+				rf.handleVoteReply(&reply)
+			}
+		}(peerId)
+    }
+}
+
+func (rf *Raft) handleVoteReply(reply *RequestVoteReply) {
+    rf.mu.Lock()
+    defer rf.mu.Unlock()
+
+    // Ignore stale replies from past terms
+    if reply.Term < rf.currentTerm {
+        return
+    }
+
+    // Step down if we discover a higher term
+    if reply.Term > rf.currentTerm {
+        rf.currentTerm = reply.Term
+        rf.state = "follower"
+        rf.votedFor = -1
+        return
+    }
+
+    // Count votes only if we're still a candidate in this term
+    if rf.state != "candidate" {
+        return
+    }
+
+    if reply.VoteGranted {
+        rf.votesReceived++
+        if rf.votesReceived > len(rf.peers)/2 && rf.state == "candidate" {
+            // Won the election!
+            rf.state = "leader"
+            rf.votedFor = -1
+            go rf.heartbeat()
+        }
+    }
 }
 
 // the service or tester wants to create a Raft server. the ports
@@ -348,6 +421,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	rf.currentTerm = 0
 	rf.votedFor = -1
+	rf.votesReceived = 0
 	rf.log = make([]LogEntry, 1)				// to be changed to log entry struct, index 0 is dummy
 
 	rf.commitIndex = 0
@@ -355,13 +429,14 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	rf.nextIndex = make([]int, len(peers))
 	rf.matchIndex = make([]int, len(peers))
+	rf.lastHeartbeat = time.Now()
 	
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
-	go rf.heartbeat()
+	// go rf.heartbeat()
 
 
 	return rf
