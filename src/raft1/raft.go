@@ -149,6 +149,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
         rf.currentTerm = args.Term
         rf.votedFor = -1
         rf.state = "follower"
+		rf.votesReceived = 0
     }
 
 	reply.Term = rf.currentTerm
@@ -189,7 +190,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	}
 	// log checks for 3B
 
-	if args.Term > rf.currentTerm {
+	if args.Term >= rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
 		rf.state = "follower"
@@ -341,6 +342,7 @@ func (rf *Raft) holdElection() {
     term := rf.currentTerm
     rf.votedFor = rf.me
     rf.votesReceived = 1 // voted for self
+	rf.lastHeartbeat = time.Now()
 	loglen := len(rf.log) - 1
     rf.mu.Unlock()
 
