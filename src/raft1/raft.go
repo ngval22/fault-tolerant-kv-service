@@ -7,14 +7,13 @@ package raft
 // Make() creates a new raft peer that implements the raft interface.
 
 import (
-	//	"bytes"
-	// "fmt"
+	"bytes" // needed for serialization
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob" // needed for serialization
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
@@ -84,6 +83,20 @@ func (rf *Raft) persist() {
 	// e.Encode(rf.yyy)
 	// raftstate := w.Bytes()
 	// rf.persister.Save(raftstate, nil)
+
+	// persistent state includes: currentTerm, votedFor, and log[]
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	// encode the persistent fields
+	if e.Encode(rf.currentTerm) != nil ||
+		e.Encode(rf.votedFor) != nil ||
+		e.Encode(rf.log) != nil {
+		// handle error if necessary, though typical usage assumes success
+	}
+
+	raftstate := w.Bytes()
+	// save the encoded state, nil for the snapshot since 3D is not implemented yet
+	rf.persister.Save(raftstate, nil)
 }
 
 
@@ -105,6 +118,26 @@ func (rf *Raft) readPersist(data []byte) {
 	//   rf.xxx = xxx
 	//   rf.yyy = yyy
 	// }
+	
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var currentTerm int
+	var votedFor int
+	var log []LogEntry
+
+	// decode the persistent fields
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&log) != nil {
+		// if there's an error during decode, we'll just ignore the corrupted state
+		// for lab purposes. In a real system, you might log the error and crash.
+		return
+	} else {
+		rf.currentTerm = currentTerm
+		rf.votedFor = votedFor
+		rf.log = log
+	}
 }
 
 // how many bytes in Raft's persisted log?
@@ -168,11 +201,13 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 
+	// if candidate's term is greater, convert to follower and update term
 	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
 		rf.state = "follower"
 		rf.votesReceived = 0
+		rf.persist() // persistent state change
 	}
 
 	reply.Term = rf.currentTerm
@@ -180,10 +215,12 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 	upToDate := rf.isLogUpToDate(args.LastLogIndex, args.LastLogTerm)
 
+	// vote if votedFor is null or candidateId, and candidate's log is up-to-date
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) && upToDate {
 		rf.votedFor = args.CandidateId
 		reply.VoteGranted = true
 		rf.lastHeartbeat = time.Now()
+		rf.persist() // persistent state change
 	}
 }
 
@@ -208,20 +245,33 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	// 1. Reply false if term < currentTerm
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
 		reply.Success = false
 		return
 	}
 
+	// Reset heartbeat timer - we've heard from a valid leader
 	rf.lastHeartbeat = time.Now()
-	if args.Term > rf.currentTerm || rf.state != "follower" {
+
+	// 2. If RPC request contains a newer term:
+	// update currentTerm, reset votedFor, convert to follower.
+	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
 		rf.state = "follower"
+		rf.persist() // State changed, persist immediately
+	} else if rf.state != "follower" {
+		// 3. If RPC request is for the current term but we are a Candidate or Leader:
+		// recognize the valid leader and step down, but DO NOT reset votedFor.
+		rf.state = "follower"
+		// No persist() needed - 'state' is not persisted
 	}
+
 	reply.Term = rf.currentTerm
 
+	// 4. Check log consistency (PrevLogIndex/PrevLogTerm)
 	lastLogIndex := len(rf.log) - 1
 	if args.PrevLogIndex > lastLogIndex {
 		reply.Success = false
@@ -233,7 +283,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
 		reply.Success = false
 		reply.ConflictTerm = rf.log[args.PrevLogIndex].Term
-		// find the first index in the log with ConflictTerm
+		
+		// Optimization: find the first index of the conflicting term
 		conflictIndex := args.PrevLogIndex
 		for conflictIndex > 0 && rf.log[conflictIndex-1].Term == reply.ConflictTerm {
 			conflictIndex--
@@ -242,25 +293,41 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 
-	// existing entry conflicts with a new one (same index but different terms),
+	// 5. Log Reconciliation (Truncate and Append)
 	insertIndex := args.PrevLogIndex + 1
+	logModified := false
+
 	for i, entry := range args.Entries {
 		logIndex := insertIndex + i
-		if logIndex <= lastLogIndex && rf.log[logIndex].Term != entry.Term {
-			rf.log = rf.log[:logIndex]
-			lastLogIndex = logIndex - 1
-		}
-		if logIndex > lastLogIndex {
+		if logIndex < len(rf.log) {
+			// Entry exists at this index
+			if rf.log[logIndex].Term != entry.Term {
+				// Conflict: truncate from this point and append new entry
+				rf.log = rf.log[:logIndex]
+				rf.log = append(rf.log, entry)
+				logModified = true
+			}
+			// If terms match, skip (idempotency)
+		} else {
+			// Beyond current log, append new entry
 			rf.log = append(rf.log, entry)
+			logModified = true
 		}
 	}
+	
+	if logModified {
+		rf.persist()
+	}
 
+	// 6. Update Commit Index
 	if args.LeaderCommit > rf.commitIndex {
-		newCommitIndex := args.LeaderCommit
-		if newCommitIndex > len(rf.log)-1 {
-			newCommitIndex = len(rf.log) - 1
+		lastMatchIndex := args.PrevLogIndex + len(args.Entries)
+
+		if args.LeaderCommit < lastMatchIndex {
+			rf.commitIndex = args.LeaderCommit
+		} else {
+			rf.commitIndex = lastMatchIndex
 		}
-		rf.commitIndex = newCommitIndex
 	}
 
 	reply.Success = true
@@ -300,6 +367,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 
 	newEntry := LogEntry{Term: rf.currentTerm, Command: command}
 	rf.log = append(rf.log, newEntry)
+	rf.persist() // persistent state change: log was modified
 
 	index := len(rf.log) - 1
 	term := rf.currentTerm
@@ -334,18 +402,21 @@ func (rf *Raft) applier() {
 		time.Sleep(10 * time.Millisecond)
 
 		rf.mu.Lock()
+		var msgsToApply []raftapi.ApplyMsg
 		for rf.lastApplied < rf.commitIndex {
 			rf.lastApplied++
-			msg := raftapi.ApplyMsg{
+			msgsToApply = append(msgsToApply, raftapi.ApplyMsg{
 				CommandValid: true,
 				Command:      rf.log[rf.lastApplied].Command,
 				CommandIndex: rf.lastApplied,
-			}
-			rf.mu.Unlock()
-			rf.applyCh <- msg
-			rf.mu.Lock()
+			})
 		}
+		
 		rf.mu.Unlock()
+
+		for _, msg := range msgsToApply {
+			rf.applyCh <- msg
+		}
 	}
 }
 
@@ -358,7 +429,7 @@ func (rf *Raft) ticker() {
 		lastHeartbeat := rf.lastHeartbeat
 		rf.mu.Unlock()
 
-		electionTimeout := 1000 + (rand.Int63() % 150)
+		electionTimeout := 400 + (rand.Int63() % 150)
 		timePassed := time.Since(lastHeartbeat)
 		if state != "leader" && timePassed > time.Duration(electionTimeout)*time.Millisecond {
 			go rf.holdElection()
@@ -392,7 +463,9 @@ func (rf *Raft) leaderReplicationLoop(once bool) {
 		
 		prevLogTerm := rf.log[prevLogIndex].Term
 		
-		entries := rf.log[nextIndex:]
+		rawEntries := rf.log[nextIndex:]
+        entries := make([]LogEntry, len(rawEntries))
+        copy(entries, rawEntries)
 		
 		currentTerm := rf.currentTerm
 		leaderCommit := rf.commitIndex
@@ -423,6 +496,7 @@ func (rf *Raft) leaderReplicationLoop(once bool) {
 				rf.currentTerm = reply.Term
 				rf.state = "follower"
 				rf.votedFor = -1
+				rf.persist() // persistent state change
 				return
 			}
 
@@ -433,13 +507,16 @@ func (rf *Raft) leaderReplicationLoop(once bool) {
 					rf.nextIndex[peerId] = newMatchIndex + 1
 				}
 
+				// rule 5.3: If there exists an N > commitIndex such that N is replicated on a majority
+				// of servers, and log[N].term == currentTerm: set commitIndex = N.
+				// Search backward for the largest N
 				N := len(rf.log) - 1
 				for N > rf.commitIndex {
 					if rf.log[N].Term != rf.currentTerm {
-						break
+						break // only commit entries from current term
 					}
 					
-					replicatedCount := 1 
+					replicatedCount := 1 // including leader
 					for i := range rf.peers {
 						if i != rf.me && rf.matchIndex[i] >= N {
 							replicatedCount++
@@ -453,7 +530,12 @@ func (rf *Raft) leaderReplicationLoop(once bool) {
 					N--
 				}
 			} else {
-				if reply.ConflictTerm != -1 {
+				// Optimization: faster log backtracking
+				// Case 3: follower's log is too short (ConflictTerm == -1 and ConflictIndex is lastLogIndex + 1 in AppendEntries)
+				if reply.ConflictTerm == -1 {
+					rf.nextIndex[peerId] = reply.ConflictIndex
+				} else {
+					// Follower has a conflict. Check if leader has ConflictTerm.
 					lastIndexOfConflictTerm := -1
 					for i := len(rf.log) - 1; i >= 1; i-- {
 						if rf.log[i].Term == reply.ConflictTerm {
@@ -463,14 +545,12 @@ func (rf *Raft) leaderReplicationLoop(once bool) {
 					}
 
 					if lastIndexOfConflictTerm > 0 {
+						// Case 2: leader has XTerm, set nextIndex to the index after leader's last entry for XTerm
 						rf.nextIndex[peerId] = lastIndexOfConflictTerm + 1
 					} else {
+						// Case 1: leader doesn't have XTerm, set nextIndex = XIndex
 						rf.nextIndex[peerId] = reply.ConflictIndex
 					}
-				} else if reply.ConflictIndex != 0 {
-					rf.nextIndex[peerId] = reply.ConflictIndex
-				} else {
-					rf.nextIndex[peerId] = nextIndex - 1
 				}
 				
 				if rf.nextIndex[peerId] < 1 {
@@ -517,12 +597,14 @@ func (rf *Raft) holdElection() {
 		return
 	}
 
+	// increment currentTerm and change state to candidate
 	rf.state = "candidate"
 	rf.currentTerm += 1
 	term := rf.currentTerm
 	rf.votedFor = rf.me
 	rf.votesReceived = 1 // voted for self
 	rf.lastHeartbeat = time.Now()
+	rf.persist() // persistent state change
 
 	lastLogIndex := len(rf.log) - 1
 	lastLogTerm := rf.log[lastLogIndex].Term
@@ -561,6 +643,7 @@ func (rf *Raft) handleVoteReply(reply *RequestVoteReply) {
 		rf.currentTerm = reply.Term
 		rf.state = "follower"
 		rf.votedFor = -1
+		rf.persist() // persistent state change
 		return
 	}
 
@@ -572,7 +655,6 @@ func (rf *Raft) handleVoteReply(reply *RequestVoteReply) {
 		rf.votesReceived++
 		if rf.votesReceived > len(rf.peers)/2 && rf.state == "candidate" {
 			rf.state = "leader"
-			rf.votedFor = -1
 
 			lastLogIndex := len(rf.log) - 1
 			for i := range rf.peers {
@@ -609,21 +691,28 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.currentTerm = 0
 	rf.votedFor = -1
 	rf.votesReceived = 0
-	rf.log = []LogEntry{{Term: 0, Command: nil}}
+	rf.log = []LogEntry{{Term: 0, Command: nil}} // always start with a dummy entry at index 0
 
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 
 	rf.nextIndex = make([]int, len(peers))
 	rf.matchIndex = make([]int, len(peers))
-	for i := range rf.peers {
-		rf.nextIndex[i] = len(rf.log)
-		rf.matchIndex[i] = 0
-	}
+	// note: nextIndex and matchIndex are volatile state and will be initialized below or upon becoming leader
+
 	rf.lastHeartbeat = time.Now()
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+
+	// after reading persistent state, volatile state must be initialized
+	// nextIndex and matchIndex depend on the log length, which is now restored
+	lastLogIndex := len(rf.log)
+	for i := range rf.peers {
+		// for a new peer, or a restarted one, nextIndex is log length + 1
+		rf.nextIndex[i] = lastLogIndex
+		rf.matchIndex[i] = 0
+	}
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
