@@ -18,6 +18,8 @@ type Op struct {
 	// Your definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
+	Request any
+	UniqueId int
 }
 
 
@@ -68,6 +70,8 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 	if !useRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+
+	go rsm.ReaderRoutine()
 	return rsm
 }
 
@@ -75,6 +79,21 @@ func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
 }
 
+
+func (rsm *RSM) ReaderRoutine() {
+	// read from channel applyCh, message by message
+	for message := range rsm.applyCh {
+		// found valid commited log
+		if message.CommandValid == true {
+			// apply to state machine / DoOp
+			result := rsm.sm.DoOp(message.Command)
+
+			// send signal to the submit so that it can return the result that DoOp reeturns TODO
+
+
+		}
+	}
+}
 
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
@@ -86,5 +105,20 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	// is the argument to Submit and id is a unique id for the op.
 
 	// your code here
+
+	// create op struct instance
+	// TODO: calculate unique id
+	op := Op { Request: req, UniqueId: -1 }
+
+	// call raft.start() with that instance, check for wrong leader err and act accordingly.
+	idx, term, isLeader = rsm.rf.Start(op)
+	if !isLeader {
+		return rpc.ErrWrongLeader, nil
+	}
+
+	// TODO:
+	// somehow sleep and wait for the doOp return value to return to the client.
+	// also check if leader changed/ is wrong.
+
 	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
 }
