@@ -56,6 +56,7 @@ type RSM struct {
 	sm           StateMachine
 	// Your definitions here.
 	opsWaiting map[waitKey]chan ReaderReturn
+	done       chan struct{}
 }
 
 // servers[] contains the ports of the set of
@@ -80,6 +81,7 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
 		opsWaiting: make(map[waitKey]chan ReaderReturn),
+		done:       make(chan struct{}),
 	}
 	if !useRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
@@ -98,35 +100,36 @@ func (rsm *RSM) ReaderRoutine() {
 	// read from channel applyCh, message by message
 	for message := range rsm.applyCh {
 		// found valid commited log
-		if message.CommandValid != true {
-			continue
-		}
+		if message.CommandValid {
+			// apply to state machine / DoOp
+			op := message.Command.(Op)
+			opId := op.UniqueId
 
-		// apply to state machine / DoOp
-		op := message.Command.(Op)
-		opId := op.UniqueId
-
-		rsm.mu.Lock()
-		result := rsm.sm.DoOp(op.Request)
-		currentTerm, isLeader := rsm.rf.GetState()
-		key := waitKey{
-			index: message.CommandIndex,
-			term:  message.CommandTerm,
-		}
-		channel, found := rsm.opsWaiting[key]
-		rsm.mu.Unlock()
-		if found && isLeader && currentTerm == message.CommandTerm {
-			readerPair := ReaderReturn {
-				result: result,
-				id: opId,
-				term: message.CommandTerm,
+			rsm.mu.Lock()
+			result := rsm.sm.DoOp(op.Request)
+			currentTerm, isLeader := rsm.rf.GetState()
+			key := waitKey{
+				index: message.CommandIndex,
+				term:  message.CommandTerm,
 			}
-			select {
-			case channel <- readerPair:
-			default:
+			channel, found := rsm.opsWaiting[key]
+			rsm.mu.Unlock()
+			if found && isLeader && currentTerm == message.CommandTerm {
+				readerPair := ReaderReturn {
+					result: result,
+					id: opId,
+					term: message.CommandTerm,
+				}
+				select {
+				case channel <- readerPair:
+				default:
+				}
 			}
+		} else if message.SnapshotValid {
+			rsm.sm.Restore(message.Snapshot)
 		}
 	}
+	close(rsm.done)
 }
 
 
@@ -166,14 +169,30 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
         rsm.mu.Unlock()
     }()
 
-	select {
-	case res := <-readerChan:
-		if res.id == op.UniqueId && res.term == term {
-			return rpc.OK, res.result
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	timeout := time.After(8 * time.Second)
+
+	for {
+		select {
+		case res := <-readerChan:
+			if res.id == op.UniqueId && res.term == term {
+				return rpc.OK, res.result
+			}
+			return rpc.ErrWrongLeader, nil
+
+		case <-rsm.done:
+			return rpc.ErrWrongLeader, nil
+
+		case <-timeout:
+			return rpc.ErrWrongLeader, nil
+
+		case <-ticker.C:
+			_, stillLeader := rsm.rf.GetState()
+			if !stillLeader {
+				return rpc.ErrWrongLeader, nil
+			}
 		}
-		return rpc.ErrWrongLeader, nil
-	case <-time.After(2200 * time.Millisecond):
-		return rpc.ErrWrongLeader, nil
 	}
-	return rpc.ErrWrongLeader, nil
 }
