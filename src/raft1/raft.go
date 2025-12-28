@@ -361,6 +361,7 @@ func (rf *Raft) sendCommits() {
 			msg.CommandValid = true
 			msg.CommandIndex = lastApplied + i + 1 // log is 1 indexed
 			msg.Command = entries[i].Command
+			msg.CommandTerm = rf.currentTerm
 			rf.sendCommit(msg)
 		}
 		lastApplied = nextCommit + 1

@@ -8,7 +8,9 @@ import (
 	"6.5840/raft1"
 	"6.5840/raftapi"
 	"6.5840/tester1"
-
+	"github.com/google/uuid"
+	"time"
+	// "fmt"
 )
 
 var useRaftStateMachine bool // to plug in another raft besided raft1
@@ -19,9 +21,19 @@ type Op struct {
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
 	Request any
-	UniqueId int
+	UniqueId uuid.UUID
 }
 
+type waitKey struct {
+    index int
+    term  int
+}
+
+type ReaderReturn struct{
+	result any
+	id uuid.UUID
+	term int
+}
 
 // A server (i.e., ../server.go) that wants to replicate itself calls
 // MakeRSM and must implement the StateMachine interface.  This
@@ -43,6 +55,7 @@ type RSM struct {
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
 	// Your definitions here.
+	opsWaiting map[waitKey]chan ReaderReturn
 }
 
 // servers[] contains the ports of the set of
@@ -66,6 +79,7 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
+		opsWaiting: make(map[waitKey]chan ReaderReturn),
 	}
 	if !useRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
@@ -84,16 +98,37 @@ func (rsm *RSM) ReaderRoutine() {
 	// read from channel applyCh, message by message
 	for message := range rsm.applyCh {
 		// found valid commited log
-		if message.CommandValid == true {
-			// apply to state machine / DoOp
-			result := rsm.sm.DoOp(message.Command)
+		if message.CommandValid != true {
+			continue
+		}
 
-			// send signal to the submit so that it can return the result that DoOp reeturns TODO
+		// apply to state machine / DoOp
+		op := message.Command.(Op)
+		opId := op.UniqueId
 
-
+		rsm.mu.Lock()
+		result := rsm.sm.DoOp(op.Request)
+		currentTerm, isLeader := rsm.rf.GetState()
+		key := waitKey{
+			index: message.CommandIndex,
+			term:  message.CommandTerm,
+		}
+		channel, found := rsm.opsWaiting[key]
+		rsm.mu.Unlock()
+		if found && isLeader && currentTerm == message.CommandTerm {
+			readerPair := ReaderReturn {
+				result: result,
+				id: opId,
+				term: message.CommandTerm,
+			}
+			select {
+			case channel <- readerPair:
+			default:
+			}
 		}
 	}
 }
+
 
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
@@ -107,18 +142,38 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	// your code here
 
 	// create op struct instance
-	// TODO: calculate unique id
-	op := Op { Request: req, UniqueId: -1 }
+	op := Op { 
+		Request: req, 
+		UniqueId: uuid.New(),
+	}
 
 	// call raft.start() with that instance, check for wrong leader err and act accordingly.
-	idx, term, isLeader = rsm.rf.Start(op)
+	idx, term, isLeader := rsm.rf.Start(op)
 	if !isLeader {
 		return rpc.ErrWrongLeader, nil
 	}
 
-	// TODO:
-	// somehow sleep and wait for the doOp return value to return to the client.
-	// also check if leader changed/ is wrong.
+	readerChan := make(chan ReaderReturn, 1)
 
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	key := waitKey{idx, term}
+	rsm.mu.Lock()
+	rsm.opsWaiting[key] = readerChan
+	rsm.mu.Unlock()
+
+	defer func() {
+        rsm.mu.Lock()
+        delete(rsm.opsWaiting, key)
+        rsm.mu.Unlock()
+    }()
+
+	select {
+	case res := <-readerChan:
+		if res.id == op.UniqueId && res.term == term {
+			return rpc.OK, res.result
+		}
+		return rpc.ErrWrongLeader, nil
+	case <-time.After(2200 * time.Millisecond):
+		return rpc.ErrWrongLeader, nil
+	}
+	return rpc.ErrWrongLeader, nil
 }
