@@ -87,6 +87,12 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
 
+	// restore from snapshot
+	snapshot := persister.ReadSnapshot()
+	if len(snapshot) > 0 {
+		rsm.sm.Restore(snapshot)
+	}
+
 	go rsm.ReaderRoutine()
 	return rsm
 }
@@ -125,8 +131,15 @@ func (rsm *RSM) ReaderRoutine() {
 				default:
 				}
 			}
+
+			if rsm.maxraftstate != -1 && rsm.rf.PersistBytes() >= rsm.maxraftstate {
+				snapshot := rsm.sm.Snapshot()
+				rsm.rf.Snapshot(message.CommandIndex, snapshot)
+			}
 		} else if message.SnapshotValid {
+			rsm.mu.Lock()
 			rsm.sm.Restore(message.Snapshot)
+			rsm.mu.Unlock()
 		}
 	}
 	close(rsm.done)

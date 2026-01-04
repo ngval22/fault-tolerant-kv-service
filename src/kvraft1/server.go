@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"bytes"
 	"sync/atomic"
 	"sync"
 	"fmt"
@@ -111,11 +112,33 @@ func (kv *KVServer) DoOp(req any) any {
 
 func (kv *KVServer) Snapshot() []byte {
 	// Your code here
-	return nil
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	e.Encode(kv.kvMap)
+	e.Encode(kv.lastApplied)
+	return w.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
 	// Your code here
+	if data == nil || len(data) < 1 { // bootstrap without any state?
+		return
+	}
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var kvMap map[string]ValueVersion
+	var lastApplied map[int64]LastOp
+	if d.Decode(&kvMap) != nil ||
+		d.Decode(&lastApplied) != nil {
+		fmt.Println("KVSERVER RESTORE FAILED")
+	} else {
+		kv.mu.Lock()
+		defer kv.mu.Unlock()
+		kv.kvMap = kvMap
+		kv.lastApplied = lastApplied
+	}
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
