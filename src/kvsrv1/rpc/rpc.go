@@ -22,6 +22,8 @@ type PutArgs struct {
 	Key     string
 	Value   string
 	Version Tversion
+	Cid int64
+	Seq int
 }
 
 type PutReply struct {
@@ -30,6 +32,8 @@ type PutReply struct {
 
 type GetArgs struct {
 	Key string
+	Cid int64
+	Seq int
 }
 
 type GetReply struct {
