@@ -2,6 +2,8 @@ package kvraft
 
 import (
 	"sync/atomic"
+	"sync"
+	"fmt"
 
 	"6.5840/kvraft1/rsm"
 	"6.5840/kvsrv1/rpc"
@@ -17,6 +19,29 @@ type KVServer struct {
 	rsm  *rsm.RSM
 
 	// Your definitions here.
+	kvMap map[string]ValueVersion
+	lastApplied map[int64]LastOp
+	mu      sync.Mutex
+}
+
+type LastOp struct {
+	Seq   int
+	Reply any // Cache the reply to return for retries
+}
+
+type ValueVersion struct {
+	Value string
+	Version rpc.Tversion
+}
+
+type Command struct {
+	// TODO CAPS MAY NEEDED ?
+	Operation string	// get or put
+	Key string
+	Value string
+	Version rpc.Tversion
+	ClientId int64
+	Seq int
 }
 
 // To type-cast req to the right type, take a look at Go's type switches or type
@@ -26,7 +51,62 @@ type KVServer struct {
 // https://go.dev/tour/methods/15
 func (kv *KVServer) DoOp(req any) any {
 	// Your code here
-	return nil
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	cmd := req.(Command)
+	// locking may need here or is it handled in rsm?
+
+	if op, ok := kv.lastApplied[cmd.ClientId]; ok && op.Seq == cmd.Seq {
+
+		// fmt.Println(kv.lastApplied)
+		// fmt.Println(op)
+		// fmt.Println(op.Seq)
+		fmt.Print()
+		return op.Reply
+	}
+	// if op, ok := kv.lastApplied[cmd.ClientId]; ok && op.Seq > cmd.Seq {
+	//    return nil
+	//   }
+
+	var result any
+
+	if cmd.Operation == "get" {
+		val, ok := kv.kvMap[cmd.Key]
+		if ok {
+			result = rpc.GetReply {
+				Value: val.Value,
+				Version: val.Version, // ?????????????
+				Err: rpc.OK,
+			}
+		} else {
+			result = rpc.GetReply {
+				Value: "",
+				Version: 0, // ?????????????
+				Err: rpc.ErrNoKey,
+			}
+		}
+	} else if cmd.Operation == "put" {
+		// TODO VERSION CHECK !!!!!!!!!!!!!!!!!
+		current, exists := kv.kvMap[cmd.Key]
+		if !exists || current.Version == cmd.Version {
+			kv.kvMap[cmd.Key] = ValueVersion{
+				Value:   cmd.Value,
+				Version: cmd.Version + 1, // Or logic based on your spec
+			}
+			result = rpc.PutReply{Err: rpc.OK}
+		} else {
+			result = rpc.PutReply{Err: rpc.ErrVersion}
+		}
+	}
+
+	// ???????
+	kv.lastApplied[cmd.ClientId] = LastOp{
+		Seq:   cmd.Seq,
+		Reply: result,
+	}
+
+	return result
 }
 
 func (kv *KVServer) Snapshot() []byte {
@@ -42,12 +122,44 @@ func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a GetReply: rep.(rpc.GetReply)
+	cmd := Command {
+		Operation: "get",
+		Key: args.Key,
+		Value: "",
+		ClientId:  args.Cid,
+		Seq:       args.Seq,
+	}
+	err, submitReply := kv.rsm.Submit(cmd)
+	if err == rpc.ErrWrongLeader {
+		reply.Err = rpc.ErrWrongLeader
+		return
+	}
+	getReply := submitReply.(rpc.GetReply)
+
+	reply.Value = getReply.Value
+	reply.Version = getReply.Version
+	reply.Err = getReply.Err
 }
 
 func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a PutReply: rep.(rpc.PutReply)
+	cmd := Command {
+		Operation: "put",
+		Key: args.Key,
+		Value: args.Value,
+		Version: args.Version,
+		ClientId:  args.Cid,
+		Seq:       args.Seq,
+	}
+	err, submitReply := kv.rsm.Submit(cmd)
+	if err == rpc.ErrWrongLeader {
+		reply.Err = rpc.ErrWrongLeader
+		return
+	}
+	res := submitReply.(rpc.PutReply)
+	reply.Err = res.Err
 }
 
 // the tester calls Kill() when a KVServer instance won't
@@ -76,8 +188,17 @@ func StartKVServer(servers []*labrpc.ClientEnd, gid tester.Tgid, me int, persist
 	labgob.Register(rsm.Op{})
 	labgob.Register(rpc.PutArgs{})
 	labgob.Register(rpc.GetArgs{})
+	labgob.Register(rpc.PutReply{})
+	labgob.Register(rpc.GetReply{})
+	labgob.Register(Command{})
+	labgob.Register(ValueVersion{})
+	labgob.Register(LastOp{})
 
-	kv := &KVServer{me: me}
+	kv := &KVServer{
+		me: me, 
+		kvMap: make(map[string]ValueVersion),
+		lastApplied: make(map[int64]LastOp),
+	}
 
 
 	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)

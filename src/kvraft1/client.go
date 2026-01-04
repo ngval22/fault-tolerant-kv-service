@@ -4,6 +4,9 @@ import (
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
 	"6.5840/tester1"
+	"fmt"
+	"crypto/rand"
+	"encoding/binary"
 )
 
 
@@ -11,10 +14,19 @@ type Clerk struct {
 	clnt    *tester.Clnt
 	servers []string
 	// You will have to modify this struct.
+	lastLeader int
+	cid int64
+	seq int
+}
+
+func randomInt64() int64 {
+	var b [8]byte
+	rand.Read(b[:])
+	return int64(binary.BigEndian.Uint64(b[:]))
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
-	ck := &Clerk{clnt: clnt, servers: servers}
+	ck := &Clerk{clnt: clnt, servers: servers, lastLeader: 0, cid: randomInt64(), seq: 0}
 	// You'll have to add code here.
 	return ck
 }
@@ -30,9 +42,29 @@ func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-
 	// You will have to modify this function.
-	return "", 0, ""
+	ck.seq++
+	args := &rpc.GetArgs { Key: key, Cid: ck.cid, Seq: ck.seq}
+	// fmt.Println("get Happened args:")
+	// fmt.Println(args)
+	fmt.Print()
+
+	for {
+		// TODO Calculate i
+		i := ck.lastLeader
+		reply := &rpc.GetReply {}
+		ok := ck.clnt.Call(ck.servers[i], "KVServer.Get", args, reply)
+
+		if ok && reply.Err == rpc.OK {
+			// fmt.Print("get returned: ")
+			// fmt.Println(reply.Value)
+			return reply.Value, reply.Version, rpc.OK
+		}
+		if ok && reply.Err == rpc.ErrNoKey {
+			return "", 0, rpc.ErrNoKey
+		}
+		ck.lastLeader = (ck.lastLeader + 1) % len(ck.servers)
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -54,5 +86,31 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
-	return ""
+	ck.seq++
+	args := &rpc.PutArgs { Key: key, Value: value, Version: version, Cid: ck.cid, Seq: ck.seq}
+	// fmt.Println("put Happened args:")
+	// fmt.Println(args)
+	firstAttempt := true
+
+    for {
+		i := ck.lastLeader
+		reply := &rpc.PutReply {}
+		// TODO Calculate i
+        ok := ck.clnt.Call(ck.servers[i], "KVServer.Put", args, reply)
+        if ok {
+            if reply.Err == rpc.OK {
+                return rpc.OK
+            }
+            if reply.Err == rpc.ErrVersion {
+                if firstAttempt {
+                    return rpc.ErrVersion
+                }
+                return rpc.ErrMaybe
+			}
+			if reply.Err != rpc.ErrWrongLeader {
+				firstAttempt = false
+			}
+		}
+		ck.lastLeader = (ck.lastLeader + 1) % len(ck.servers)
+    }
 }
